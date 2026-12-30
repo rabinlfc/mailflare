@@ -9,7 +9,8 @@ import nodemailer from "nodemailer";
 import relay from "../deploy/cloudflare-email-relay/src/index.ts";
 
 // Mail that will not be stored must not be acknowledged as delivered. The real relay Worker, /api/inbound, the
-// Email app's receiving code and the SMTP listener run here against a migrated database.
+// Email app's receiving code, the SMTP listener and what the Worker's email handler calls run here against a migrated
+// database.
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const directory = mkdtempSync(join(root, "node_modules", "mailflare-unroutable-"));
@@ -24,7 +25,8 @@ await build({
 			export { domains } from "./src/db/schema/index.ts";
 			export { addDomainForUser, dnsSkippedUpdate } from "./src/lib/domains/service.ts";
 			export { EXTERNAL_ZONE_ID } from "./src/lib/domains/external.ts";
-			export { processInboundMessage } from "./src/lib/email/incoming-service.ts";
+			export { handleIncomingMail, processInboundMessage } from "./src/lib/email/incoming-service.ts";
+			export { adaptCloudflareMessage } from "./extensions/plugin-email-cloudflare/src/inbound.ts";
 			export { POST } from "./src/app/api/inbound/route.ts";
 		`,
 		resolveDir: root,
@@ -55,7 +57,7 @@ await build({
 		},
 	}],
 });
-const { SqliteDatabase, applyMigrations, startSmtpListener, getDb, domains, addDomainForUser, dnsSkippedUpdate, EXTERNAL_ZONE_ID, processInboundMessage, POST } =
+const { SqliteDatabase, applyMigrations, startSmtpListener, getDb, domains, addDomainForUser, dnsSkippedUpdate, EXTERNAL_ZONE_ID, handleIncomingMail, adaptCloudflareMessage, processInboundMessage, POST } =
 	await import(pathToFileURL(join(directory, "entry.mjs")).href);
 const { eq } = await import("drizzle-orm");
 
@@ -97,13 +99,17 @@ async function fixture(t) {
 		return response;
 	});
 
+	const throughRelay = (message) => relay.email(message, relayEnv);
+	/** What worker.ts does with a live message from Cloudflare Email Routing. */
+	const throughWorker = (message) => handleIncomingMail(env, adaptCloudflareMessage(message));
+
 	/** What the sender's server sees: `accepted`, `bounced` (permanent) or `deferred` (it retries). */
-	async function deliver(to, subject = "hi", extra = {}) {
+	async function deliver(to, subject = "hi", extra = {}, through = throughRelay) {
 		const lines = Object.entries(extra).map(([name, value]) => `${name}: ${value}\r\n`).join("");
 		const text = `From: a@ext.test\r\nTo: ${to}\r\nSubject: ${subject}\r\nMessage-ID: <${subject}@ext.test>\r\n${lines}\r\nbody\r\n`;
 		const outcome = { result: "accepted", forwarded: [] };
 		try {
-			await relay.email({
+			await through({
 				from: "a@ext.test",
 				to,
 				rawSize: text.length,
@@ -111,7 +117,7 @@ async function fixture(t) {
 				headers: new Headers({ from: "a@ext.test", subject, ...extra }),
 				setReject: (reason) => Object.assign(outcome, { result: "bounced", reason }),
 				forward: async (destination) => { outcome.forwarded.push(destination); },
-			}, relayEnv);
+			});
 		} catch {
 			outcome.result = "deferred";
 		}
@@ -124,7 +130,7 @@ async function fixture(t) {
 		return database.db.prepare("SELECT mailbox_id, subject FROM messages ORDER BY subject").all().map((row) => `${row.mailbox_id}:${row.subject}`);
 	}
 
-	return { env, database, objects, queued, responses, deliver, stored };
+	return { env, database, objects, queued, responses, deliver, deliverToWorker: (to, subject, extra) => deliver(to, subject, extra, throughWorker), stored };
 }
 
 const inboundObjects = (objects) => [...objects.keys()].filter((key) => !key.startsWith("relay-seen/"));
@@ -292,4 +298,54 @@ test("SMTP: each recipient gets its own answer at RCPT TO, 550 for unmanaged and
 	});
 	assert.deepEqual(queued.map((payload) => payload.to), ["me@one.test"]);
 	assert.deepEqual(await stored(), ["me:smtp"]);
+});
+
+test("Worker: mail that will not be stored is refused or deferred on the live message, as on the other paths", async (t) => {
+	const { env, database, objects, queued, deliverToWorker, stored } = await fixture(t);
+	const { domain } = await addDomainForUser(env, "admin", "skipped.test", { skipDns: true });
+	database.db.prepare("INSERT INTO mailboxes (id, user_id, domain_id, local_part, created_at) VALUES ('skipped', 'admin', ?, 'admin', 1)").run(domain.id);
+	database.db.prepare("INSERT INTO domains (id, user_id, hostname, zone_id, status, created_at) VALUES ('ext', 'admin', 'outside.test', ?, 'pending', 1)").run(EXTERNAL_ZONE_ID);
+
+	assert.deepEqual(await deliverToWorker("x@unmanaged.test"), { result: "bounced", reason: "Relay access denied", forwarded: [] });
+	assert.deepEqual(await deliverToWorker("me@outside.test"), { result: "bounced", reason: "Relay access denied", forwarded: [] });
+	assert.deepEqual(await deliverToWorker("typo@one.test"), { result: "bounced", reason: "Mailbox unavailable", forwarded: [] });
+	assert.equal((await deliverToWorker("admin@skipped.test")).result, "deferred");
+	assert.equal(queued.length, 0);
+	assert.deepEqual([...objects.keys()], [], "no raw copy is left behind");
+
+	await getDb(env).update(domains).set(dnsSkippedUpdate(domain, false)).where(eq(domains.id, domain.id));
+	assert.equal((await deliverToWorker("admin@skipped.test")).result, "accepted");
+	assert.deepEqual(await stored(), ["skipped:hi"]);
+});
+
+test("Worker: delivery, catch-all, forward and reject rules, report mail and a failed check are unchanged", async (t) => {
+	const { database, queued, deliverToWorker, stored } = await fixture(t);
+	database.db.exec(NEWSLETTER_RULE);
+	assert.equal((await deliverToWorker("me@one.test", "direct")).result, "accepted");
+	assert.equal((await deliverToWorker("typo@one.test", "newsletter", BULK)).result, "accepted");
+	database.db.exec(`
+		INSERT INTO domain_deliverability (domain_id, reports_enabled, updated_at) VALUES ('one', 1, 1);
+		INSERT INTO routing_rules (id, user_id, domain_id, scope, mailbox_id, pattern, match_field, match_operator, match_value, action, forward_to, reject_reason, enabled, priority, created_at) VALUES
+			('blocked', 'admin', 'one', 'domain', NULL, 'blocked@one.test', 'recipient', 'exact', 'blocked@one.test', 'reject', NULL, 'No mail here', 1, 30, 1),
+			('team', 'admin', 'one', 'domain', NULL, 'team@one.test', 'recipient', 'exact', 'team@one.test', 'forward', 'team@elsewhere.test', NULL, 1, 20, 1),
+			('any', 'admin', 'one', 'domain', 'all', '*', 'recipient', 'contains', '*', 'store', NULL, NULL, 1, 5, 1);
+	`);
+	assert.equal((await deliverToWorker("anything@one.test", "catch-all")).result, "accepted");
+	assert.deepEqual(await deliverToWorker("team@one.test", "forwarded"), { result: "accepted", forwarded: ["team@elsewhere.test"] });
+	assert.deepEqual(await deliverToWorker("blocked@one.test", "blocked"), { result: "bounced", reason: "No mail here", forwarded: [] });
+	assert.deepEqual(await stored(), ["all:catch-all", "me:direct", "all:newsletter"]);
+
+	assert.equal((await deliverToWorker("mailflare-reports@one.test", "report")).result, "accepted");
+	assert.equal(queued.length, 1);
+	database.db.exec("ALTER TABLE domains DROP COLUMN send_as");
+	assert.equal((await deliverToWorker("me@one.test", "migration-pending")).result, "accepted");
+	assert.equal(queued.length, 2);
+});
+
+test("Worker: with the Email app off its own refusal still comes first", async (t) => {
+	const { database, deliverToWorker } = await fixture(t);
+	database.db.exec("INSERT INTO plugin_states (plugin_id, enabled, updated_at) VALUES ('app-email', 0, 1)");
+	const outcome = await deliverToWorker("x@unmanaged.test");
+	assert.equal(outcome.result, "bounced");
+	assert.match(outcome.reason, /Email app is switched off/);
 });

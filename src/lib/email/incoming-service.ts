@@ -20,31 +20,22 @@ async function incoming(env: CloudflareEnv): Promise<IncomingMailServiceV1 | nul
 	return service;
 }
 
-export async function handleIncomingMail(env: CloudflareEnv, message: IncomingMailAdapter): Promise<void> {
-	const service = await incoming(env);
-	if (service) return service.handle(env, message);
-	message.reject(EMAIL_APP_OFF_REASON);
-}
+type Envelope = Pick<IntakeInput, "from" | "to" | "headers">;
 
 /** What will become of the mail, asked the way the queue consumer asks it: without a route it drops the mail. */
-async function recipientState(env: CloudflareEnv, input: IntakeInput): Promise<RecipientDomainState | "unknown"> {
+async function recipientState(env: CloudflareEnv, input: Envelope): Promise<RecipientDomainState | "unknown"> {
 	const state = await getRecipientDomainState(env, input.to);
 	if (state !== "active") return state;
 	return (await resolveInboundAddress(getDb(env), input.to, input.from, { headers: input.headers })) ? "active" : "unknown";
 }
 
 /**
- * Takes mail from the SMTP listener and the relay. The Email app stores mail it finds no route for and the queue drops it
- * later, when the sender can no longer be told, so that is settled here: refused when the domain is not ours or nothing
- * on it takes the address, RecipientDomainPendingError (a temporary failure) while the domain's setup is not finished.
+ * Why mail has to be refused for good, or null to take it. The Email app stores mail it finds no route for and the queue
+ * drops it later, when the sender can no longer be told, so that is settled here: refused when the domain is not ours or
+ * nothing on it takes the address, RecipientDomainPendingError (a temporary failure) while the domain's setup is not
+ * finished.
  */
-export async function intakeIncomingMail(env: CloudflareEnv, input: IntakeInput, actions: IntakeActions): Promise<IntakeResult> {
-	const reject = async (reason: string): Promise<IntakeResult> => {
-		await actions.reject?.(reason);
-		return { action: "reject", reason };
-	};
-	const service = await incoming(env);
-	if (!service) return reject(EMAIL_APP_OFF_REASON);
+async function recipientRefusal(env: CloudflareEnv, input: Envelope): Promise<string | null> {
 	// A failed check never stops mail from being stored (a migration may be pending); the queue retries it.
 	const recipient = await recipientState(env, input).catch((error) => {
 		console.error(`Recipient check failed for ${input.to}`, error);
@@ -53,12 +44,34 @@ export async function intakeIncomingMail(env: CloudflareEnv, input: IntakeInput,
 	if (recipient === "pending") throw new RecipientDomainPendingError(input.to);
 	if (recipient === "unmanaged") {
 		console.warn(`Refused mail for a domain not managed here: ${input.to}`);
-		return reject(UNMANAGED_DOMAIN_REASON);
+		return UNMANAGED_DOMAIN_REASON;
 	}
 	if (recipient === "unknown") {
 		console.warn(`Refused mail for an address that does not exist: ${input.to}`);
-		return reject(UNKNOWN_ADDRESS_REASON);
+		return UNKNOWN_ADDRESS_REASON;
 	}
+	return null;
+}
+
+/** Takes a live message from Cloudflare Email Routing. Throwing is a temporary failure, so the sender retries. */
+export async function handleIncomingMail(env: CloudflareEnv, message: IncomingMailAdapter): Promise<void> {
+	const service = await incoming(env);
+	if (!service) return message.reject(EMAIL_APP_OFF_REASON);
+	const refusal = await recipientRefusal(env, message);
+	if (refusal) return message.reject(refusal);
+	return service.handle(env, message);
+}
+
+/** Takes mail from the SMTP listener and the relay. */
+export async function intakeIncomingMail(env: CloudflareEnv, input: IntakeInput, actions: IntakeActions): Promise<IntakeResult> {
+	const reject = async (reason: string): Promise<IntakeResult> => {
+		await actions.reject?.(reason);
+		return { action: "reject", reason };
+	};
+	const service = await incoming(env);
+	if (!service) return reject(EMAIL_APP_OFF_REASON);
+	const refusal = await recipientRefusal(env, input);
+	if (refusal) return reject(refusal);
 	return service.intake(env, input, actions);
 }
 
