@@ -1,0 +1,47 @@
+# One extra Mailflare installation on a computer that may already run another.
+# instance.sh copies this file into the instance's own folder and writes the two
+# files it reads:
+#   .env           instance name, port, image tags, tunnel token (Compose only)
+#   mailflare.env  settings and secrets of the app
+#
+# The project name comes from .env, never from the folder: two folders that are both
+# called "mailflare" would share one project, one container and one data volume.
+name: ${INSTANCE:?create the instance with instance.sh}
+
+services:
+  mailflare:
+    image: ${MAILFLARE_IMAGE:?}
+    restart: unless-stopped
+    # Loopback only. "3000:3000" would also offer plain HTTP to the whole local network.
+    ports:
+      - "127.0.0.1:${LOCAL_PORT:?}:3000"
+    env_file: mailflare.env
+    environment:
+      APP_URL: ${APP_URL:?}
+      # Cloudflare appends the visitor's address to X-Forwarded-For; login limits count by it.
+      TRUST_PROXY: "1"
+      # A tunnel carries no SMTP. Mail arrives at /api/inbound from the relay Worker.
+      SMTP_INBOUND_PORT: "0"
+    volumes:
+      - mailflare-data:/data
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  # Not started until `instance.sh publish` finds an admin account: before that,
+  # the first visitor to the public address could register as the administrator.
+  cloudflared:
+    image: ${CLOUDFLARED_IMAGE:?}
+    profiles: [tunnel]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+    depends_on:
+      mailflare:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  mailflare-data:

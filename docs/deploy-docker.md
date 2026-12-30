@@ -73,6 +73,63 @@ With Compose, set the same build arg under `build:` in `docker-compose.yml`.
 
 Plugins live in their own repositories: `docker build` downloads the official ones and any other listed in `mailflare.config.json` (tag `v<version>`) and installs them in the image. The prebuilt image has only the official plugins. See [Releasing a plugin](releasing-a-plugin.md#docker). To build without reaching GitHub, pass `--build-arg MAILFLARE_PLUGIN_REPOSITORY_BASE=<mirror>`.
 
+## A second installation on the same computer
+
+Use this to run another Mailflare next to one you already have, for example on a Mac behind a Cloudflare Tunnel. Each installation gets its own folder, data, secrets, port, tunnel and relay Worker.
+
+> **Do not start a second copy from another folder called `mailflare`.** Docker Compose names a project after its folder, so the second one replaces the first container and opens the first one's data.
+
+What stays local and what does not:
+
+| Local | Passes through others |
+| --- | --- |
+| Database, files, backups, search | Web traffic: Cloudflare decrypts it before the tunnel |
+| | Incoming mail: Cloudflare Email Routing and the relay Worker |
+| | Outgoing mail: your SMTP relay or Cloudflare |
+
+A tunnel carries web traffic only, so nobody can deliver mail to port 25 through it.
+
+1. Create it. The name must be new, and the address must not be the first installation's:
+
+   ```bash
+   deploy/local-instance/instance.sh create second https://mail.example.org
+   ```
+
+2. Set outgoing mail in `~/mailflare-instances/second/mailflare.env`. If you use `CF_TOKEN`, limit it to this domain's zone.
+3. Start it. It answers on this computer only:
+
+   ```bash
+   deploy/local-instance/instance.sh start second
+   ```
+
+4. Open the `/setup` address it prints and create the admin account. **Do this before the tunnel runs:** until an admin exists, the first visitor can register as one.
+   - Use Chrome or Firefox. Safari can refuse secure cookies on a plain `http://` address.
+   - **Leave "Skip DNS setup" off.** With it on, incoming mail is accepted and then dropped until you set up the domain.
+   - Choose a password. Add a passkey later at the public address, because passkeys belong to one address.
+5. In Cloudflare, create a **new** tunnel and copy its token. Add a published application for the public address with the service URL `http://mailflare:3000`.
+6. Publish it. This refuses to run without an admin account, then checks that the public address reaches this installation:
+
+   ```bash
+   deploy/local-instance/instance.sh publish second
+   ```
+
+7. Deploy a relay Worker of its own. Without `--name` you would overwrite the first installation's relay:
+
+   ```bash
+   cd deploy/cloudflare-email-relay && npm install
+   npx wrangler deploy --name mailflare-relay-second
+   npx wrangler secret put MAILFLARE_URL --name mailflare-relay-second
+   npx wrangler secret put INBOUND_WEBHOOK_SECRET --name mailflare-relay-second
+   ```
+
+   The secret is in `mailflare.env`. Then route the domain's catch-all to `mailflare-relay-second` under Email Routing.
+
+If you put Cloudflare Access in front, add a bypass for `/api/inbound`: the relay cannot sign in, and the server checks its signature.
+
+Back up and restore with `instance.sh backup second` and `instance.sh restore second <folder>`. To update, back up, change `MAILFLARE_IMAGE` in the instance's `.env` and run `docker compose up -d` in its folder.
+
+The computer must stay awake and signed in, with Docker set to start at login. While it is off, senders retry for a limited time.
+
 ## Receiving mail
 
 Use one or both.
