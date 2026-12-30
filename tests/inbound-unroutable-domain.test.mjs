@@ -98,8 +98,9 @@ async function fixture(t) {
 	});
 
 	/** What the sender's server sees: `accepted`, `bounced` (permanent) or `deferred` (it retries). */
-	async function deliver(to, subject = "hi") {
-		const text = `From: a@ext.test\r\nTo: ${to}\r\nSubject: ${subject}\r\nMessage-ID: <${subject}@ext.test>\r\n\r\nbody\r\n`;
+	async function deliver(to, subject = "hi", extra = {}) {
+		const lines = Object.entries(extra).map(([name, value]) => `${name}: ${value}\r\n`).join("");
+		const text = `From: a@ext.test\r\nTo: ${to}\r\nSubject: ${subject}\r\nMessage-ID: <${subject}@ext.test>\r\n${lines}\r\nbody\r\n`;
 		const outcome = { result: "accepted", forwarded: [] };
 		try {
 			await relay.email({
@@ -107,7 +108,7 @@ async function fixture(t) {
 				to,
 				rawSize: text.length,
 				raw: new Response(text).body,
-				headers: new Headers({ from: "a@ext.test", subject }),
+				headers: new Headers({ from: "a@ext.test", subject, ...extra }),
 				setReject: (reason) => Object.assign(outcome, { result: "bounced", reason }),
 				forward: async (destination) => { outcome.forwarded.push(destination); },
 			}, relayEnv);
@@ -207,14 +208,80 @@ test("relay: with the Email app off its own refusal still comes first", async (t
 	assert.match(outcome.reason, /Email app is switched off/);
 });
 
+/** A newsletter to any address of one.test is kept; it can only be recognised by its headers. */
+const NEWSLETTER_RULE = `INSERT INTO routing_rules (id, user_id, domain_id, scope, mailbox_id, pattern, match_field, match_operator, match_value, action, enabled, priority, created_at)
+	VALUES ('news', 'admin', 'one', 'domain', 'all', 'bulk', 'mail_type', 'exact', 'bulk', 'store', 1, 10, 1)`;
+const BULK = { "List-Unsubscribe": "<https://ext.test/u>", "List-Id": "<news.ext.test>", Precedence: "bulk" };
+
+test("relay: an address that does not exist on an active domain bounces, and so does a disabled mailbox", async (t) => {
+	const { database, objects, queued, deliver } = await fixture(t);
+	database.db.exec("INSERT INTO mailboxes (id, user_id, domain_id, local_part, disabled, created_at) VALUES ('off', 'admin', 'one', 'off', 1, 1)");
+	assert.deepEqual(await deliver("typo@one.test"), { result: "bounced", reason: "Mailbox unavailable", forwarded: [] });
+	assert.deepEqual(await deliver("off@one.test"), { result: "bounced", reason: "Mailbox unavailable", forwarded: [] });
+	assert.equal(queued.length, 0);
+	assert.deepEqual(inboundObjects(objects), []);
+});
+
+test("relay: a rule that reads the headers still catches mail for an address that does not exist", async (t) => {
+	const { database, deliver, stored } = await fixture(t);
+	database.db.exec(NEWSLETTER_RULE);
+	assert.equal((await deliver("typo@one.test", "newsletter", BULK)).result, "accepted");
+	assert.equal((await deliver("typo@one.test", "personal")).result, "bounced");
+	assert.deepEqual(await stored(), ["all:newsletter"]);
+});
+
+async function smtpClient(t, env) {
+	const server = startSmtpListener(env, { sendRaw: async () => true }, { port: 0, host: "127.0.0.1", maxSize: 1e6, hostname: "mx.test", tls: null });
+	t.after(() => server.close());
+	if (!server.server.listening) await once(server.server, "listening");
+	return nodemailer.createTransport({ host: "127.0.0.1", port: server.server.address().port, secure: false, ignoreTLS: true });
+}
+
+test("SMTP: an address that does not exist is refused at RCPT TO unless a catch-all takes it", async (t) => {
+	const { env, database, stored } = await fixture(t);
+	const transport = await smtpClient(t, env);
+	const info = await transport.sendMail({ from: "a@ext.test", to: ["me@one.test", "typo@one.test"], subject: "before", text: "body" });
+	assert.deepEqual(info.accepted, ["me@one.test"]);
+	assert.match(info.rejectedErrors[0].response, /^550 Mailbox unavailable/);
+	assert.equal(info.rejectedErrors[0].command, "RCPT TO");
+
+	database.db.exec(`INSERT INTO routing_rules (id, user_id, domain_id, scope, mailbox_id, pattern, match_field, match_operator, match_value, action, enabled, priority, created_at)
+		VALUES ('any', 'admin', 'one', 'domain', 'all', '*', 'recipient', 'contains', '*', 'store', 1, 10, 1)`);
+	assert.deepEqual((await transport.sendMail({ from: "a@ext.test", to: "typo@one.test", subject: "catch-all", text: "body" })).accepted, ["typo@one.test"]);
+	assert.deepEqual(await stored(), ["me:before", "all:catch-all"]);
+});
+
+test("SMTP: with a rule that reads the headers, an address that does not exist is only settled after DATA", async (t) => {
+	const { env, database, stored } = await fixture(t);
+	database.db.exec(NEWSLETTER_RULE);
+	const transport = await smtpClient(t, env);
+	assert.deepEqual((await transport.sendMail({ from: "a@ext.test", to: "typo@one.test", subject: "newsletter", text: "body", headers: BULK })).accepted, ["typo@one.test"]);
+	await assert.rejects(transport.sendMail({ from: "a@ext.test", to: "typo@one.test", subject: "personal", text: "body" }), (error) => {
+		assert.equal(error.responseCode, 550);
+		assert.equal(error.command, "DATA");
+		return true;
+	});
+	assert.deepEqual(await stored(), ["all:newsletter"]);
+});
+
+test("SMTP: the DMARC report address is taken, whatever the rules say", async (t) => {
+	const { env, database, queued } = await fixture(t);
+	database.db.exec(`
+		INSERT INTO domain_deliverability (domain_id, reports_enabled, updated_at) VALUES ('one', 1, 1);
+		INSERT INTO routing_rules (id, user_id, domain_id, scope, pattern, match_field, match_operator, match_value, action, reject_reason, enabled, priority, created_at)
+			VALUES ('none', 'admin', 'one', 'domain', '*', 'recipient', 'contains', '*', 'reject', 'No such user', 1, 10, 1);
+	`);
+	const transport = await smtpClient(t, env);
+	await assert.rejects(transport.sendMail({ from: "a@ext.test", to: "typo@one.test", subject: "x", text: "body" }), /No such user/);
+	assert.deepEqual((await transport.sendMail({ from: "a@ext.test", to: "mailflare-reports@one.test", subject: "report", text: "body" })).accepted, ["mailflare-reports@one.test"]);
+	assert.equal(queued.length, 1);
+});
+
 test("SMTP: each recipient gets its own answer at RCPT TO, 550 for unmanaged and 451 for pending domains", async (t) => {
 	const { env, database, queued, stored } = await fixture(t);
 	await addDomainForUser(env, "admin", "skipped.test", { skipDns: true });
 	database.db.prepare("INSERT INTO domains (id, user_id, hostname, zone_id, status, created_at) VALUES ('ext', 'admin', 'outside.test', ?, 'pending', 1)").run(EXTERNAL_ZONE_ID);
-	const server = startSmtpListener(env, { sendRaw: async () => true }, { port: 0, host: "127.0.0.1", maxSize: 1e6, hostname: "mx.test", tls: null });
-	t.after(() => server.close());
-	if (!server.server.listening) await once(server.server, "listening");
-	const transport = nodemailer.createTransport({ host: "127.0.0.1", port: server.server.address().port, secure: false, ignoreTLS: true });
+	const transport = await smtpClient(t, env);
 
 	const info = await transport.sendMail({ from: "a@ext.test", to: ["me@one.test", "admin@skipped.test", "x@unmanaged.test", "me@outside.test"], subject: "smtp", text: "body" });
 	assert.deepEqual(info.accepted, ["me@one.test"]);

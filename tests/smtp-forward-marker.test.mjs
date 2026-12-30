@@ -19,9 +19,9 @@ const mocks = {
 	}`,
 	"@/lib/email/inbound-attachments": "export async function inboundAttachmentLimitReasonFromRaw() { return null; }",
 	"@/db": "export function getDb() { return {}; }",
-	"@/lib/email/recipient-domain": `export const UNMANAGED_DOMAIN_REASON = ""; export async function getRecipientDomainState() { return "active"; }`,
+	"@/lib/email/recipient-domain": `export const UNKNOWN_ADDRESS_REASON = "", UNMANAGED_DOMAIN_REASON = ""; export async function getRecipientDomainState() { return "active"; }`,
 	"./smtp-auth": "export async function verifySmtpAuthentication() { return undefined; }",
-	"@/lib/email/routing": "export async function resolveInboundAddress() { return null; } export async function recordRuleMatch() {}",
+	"@/lib/email/routing": "export async function resolveInboundAddress() { return { action: \"forward\" }; } export async function recordRuleMatch() {} export async function hasHeaderRules() { return false; }",
 };
 await build({
 	entryPoints: [join(root, "server/runtime/smtp.ts")],

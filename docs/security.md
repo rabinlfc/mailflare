@@ -29,16 +29,17 @@ Public share links stop working when the message goes to Trash or Spam, or the m
 
 The SMTP listener never trusts authentication or `Received` headers written by the sender.
 
-## Mail for domains that do not receive here
+## Mail that cannot be delivered here
 
-The SMTP listener and the Cloudflare relay never accept mail for a domain that cannot keep it:
+The SMTP listener and the Cloudflare relay never accept mail they cannot keep:
 
-| Domain | Answer |
+| Mail for a domain or address | Answer |
 | --- | --- |
 | Not on this installation, a `Send-as` domain that is not active, or the domain of someone's connected outside account | Refused for good (SMTP 550), so the sender gets a bounce |
 | Added with **Skip DNS setup** and not confirmed yet | Temporary failure (SMTP 451, or 503 to the relay). Most senders keep retrying for a few days, so the mail arrives once you confirm the setup |
+| An address that does not exist, or a disabled mailbox, with no matching catch-all rule | Refused for good (SMTP 550). Senders can therefore tell which addresses exist; add a catch-all rule to take everything |
 
-The SMTP listener answers each recipient before the message is sent.
+The SMTP listener answers each recipient before the message is sent. The one exception is a domain with a rule for newsletters and promotions: unknown addresses are then settled once the message is in, because the rule reads its headers.
 
 ## Webhooks
 

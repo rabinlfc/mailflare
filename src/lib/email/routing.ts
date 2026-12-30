@@ -180,6 +180,29 @@ export async function resolveInboundAddress(
 	return null;
 }
 
+/**
+ * Whether a domain rule reads the message headers. While only the envelope is known (SMTP before DATA), no route is a
+ * final answer only when there is none.
+ */
+export async function hasHeaderRules(db: AppDatabase, toAddress: string): Promise<boolean> {
+	const parsed = parseRecipientAddress(toAddress);
+	if (!parsed) return false;
+	const [rule] = await db
+		.select({ id: routingRules.id })
+		.from(routingRules)
+		.innerJoin(domains, eq(routingRules.domainId, domains.id))
+		.where(
+			and(
+				eq(domains.hostname, parsed.domain),
+				eq(routingRules.scope, "domain"),
+				eq(routingRules.enabled, true),
+				eq(routingRules.matchField, "mail_type"),
+			),
+		)
+		.limit(1);
+	return !!rule;
+}
+
 async function isActiveUser(db: AppDatabase, userId: string): Promise<boolean> {
 	const [user] = await db.select({ disabled: users.disabled, deletedAt: users.deletedAt }).from(users).where(eq(users.id, userId)).limit(1);
 	return !!user && !user.disabled && !user.deletedAt;

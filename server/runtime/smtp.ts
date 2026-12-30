@@ -3,8 +3,8 @@ import { SMTPServer } from "smtp-server";
 import type { SMTPServerSession } from "smtp-server";
 import { intakeIncomingMail } from "@/lib/email/incoming-service";
 import { inboundAttachmentLimitReasonFromRaw } from "@/lib/email/inbound-attachments";
-import { getRecipientDomainState, UNMANAGED_DOMAIN_REASON } from "@/lib/email/recipient-domain";
-import { recordRuleMatch, resolveInboundAddress } from "@/lib/email/routing";
+import { getRecipientDomainState, UNKNOWN_ADDRESS_REASON, UNMANAGED_DOMAIN_REASON } from "@/lib/email/recipient-domain";
+import { hasHeaderRules, recordRuleMatch, resolveInboundAddress } from "@/lib/email/routing";
 import { isPublicIpv4 } from "@/lib/spam/domain-utils";
 import { getDb } from "@/db";
 import { verifySmtpAuthentication } from "./smtp-auth";
@@ -153,19 +153,22 @@ export function startSmtpListener(
 }
 
 /**
- * Why a recipient is refused at RCPT TO, or null to accept it. Unmanaged domains are refused so
- * nothing is buffered for mail we would drop anyway, and a domain whose setup is not finished is
- * a temporary failure, so the sender retries. Reject rules only look at the envelope, so
- * they are applied here too: DATA has one reply for every recipient, and a 550 there would tell
- * the sender that recipients we already stored never got the message.
+ * Why a recipient is refused at RCPT TO, or null to accept it. Unmanaged domains and addresses
+ * nothing takes are refused so nothing is buffered for mail we would drop anyway, and a domain
+ * whose setup is not finished is a temporary failure, so the sender retries. Reject rules only
+ * look at the envelope, so they are applied here too: DATA has one reply for every recipient, and
+ * a 550 there would tell the sender that recipients we already stored never got the message. Only
+ * a rule that reads the headers can still give an unknown address a route, so intake settles those.
  */
 async function recipientRefusal(env: CloudflareEnv, from: string, to: string): Promise<{ code: 451 | 550; reason: string } | null> {
 	const domain = await getRecipientDomainState(env, to);
 	if (domain === "unmanaged") return { code: 550, reason: UNMANAGED_DOMAIN_REASON };
 	if (domain === "pending") return { code: 451, reason: "Domain setup is not finished, try again later" };
+	if (domain === "report") return null;
 	const db = getDb(env);
 	const decision = await resolveInboundAddress(db, to, from);
-	if (decision?.action !== "reject") return null;
+	if (!decision) return (await hasHeaderRules(db, to)) ? null : { code: 550, reason: UNKNOWN_ADDRESS_REASON };
+	if (decision.action !== "reject") return null;
 	if (decision.ruleId) await recordRuleMatch(db, decision.ruleId).catch(() => undefined);
 	return { code: 550, reason: decision.rejectReason ?? "Message rejected by routing rule" };
 }

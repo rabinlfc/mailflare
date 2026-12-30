@@ -101,7 +101,7 @@ Optional: set `SMTP_TLS_KEY` and `SMTP_TLS_CERT` (paths in the container) to ena
 2. Give the relay and the server the same `INBOUND_WEBHOOK_SECRET`.
 3. Set `SMTP_INBOUND_PORT=0` to turn off the listener.
 
-The relay posts signed messages to `/api/inbound` and applies the server's reject or forward decision. Mail for a domain that is not on this server bounces. Mail for a domain added with **Skip DNS setup** is deferred until you confirm the setup, so senders retry ([details](security.md#mail-for-domains-that-do-not-receive-here)).
+The relay posts signed messages to `/api/inbound` and applies the server's reject or forward decision. Mail for a domain or an address that is not on this server bounces, unless a catch-all rule takes the address. Mail for a domain added with **Skip DNS setup** is deferred until you confirm the setup, so senders retry ([details](security.md#mail-that-cannot-be-delivered-here)).
 
 ## Sending mail
 

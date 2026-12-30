@@ -1,11 +1,13 @@
 import type { IncomingMailAdapter } from "@mailflare/plugin-sdk/mail";
+import { getDb } from "@/db";
 import { EMAIL_APP_OFF_REASON, isEmailAppOn } from "@/lib/apps/mail-app";
 import { getService } from "@/lib/apps/registers";
 import type { BatchBudget } from "@/lib/deliverability/ingest";
 import type { InboundQueueMessage } from "@/lib/email/inbound";
 import type { IncomingMailServiceV1, ProviderMailInput } from "@/lib/email/incoming-service-types";
 import type { IntakeActions, IntakeInput, IntakeResult } from "@/lib/email/intake-types";
-import { getRecipientDomainState, RecipientDomainPendingError, UNMANAGED_DOMAIN_REASON } from "@/lib/email/recipient-domain";
+import { getRecipientDomainState, RecipientDomainPendingError, type RecipientDomainState, UNKNOWN_ADDRESS_REASON, UNMANAGED_DOMAIN_REASON } from "@/lib/email/recipient-domain";
+import { resolveInboundAddress } from "@/lib/email/routing";
 
 /*
  * Where mail enters core. Receiving itself belongs to the Email app. With the app off, or not in the build, mail is
@@ -24,10 +26,17 @@ export async function handleIncomingMail(env: CloudflareEnv, message: IncomingMa
 	message.reject(EMAIL_APP_OFF_REASON);
 }
 
+/** What will become of the mail, asked the way the queue consumer asks it: without a route it drops the mail. */
+async function recipientState(env: CloudflareEnv, input: IntakeInput): Promise<RecipientDomainState | "unknown"> {
+	const state = await getRecipientDomainState(env, input.to);
+	if (state !== "active") return state;
+	return (await resolveInboundAddress(getDb(env), input.to, input.from, { headers: input.headers })) ? "active" : "unknown";
+}
+
 /**
  * Takes mail from the SMTP listener and the relay. The Email app stores mail it finds no route for and the queue drops it
- * later, when the sender can no longer be told, so a domain that receives nothing is settled here: refused when it is
- * not ours, RecipientDomainPendingError (a temporary failure) while its setup is not finished.
+ * later, when the sender can no longer be told, so that is settled here: refused when the domain is not ours or nothing
+ * on it takes the address, RecipientDomainPendingError (a temporary failure) while the domain's setup is not finished.
  */
 export async function intakeIncomingMail(env: CloudflareEnv, input: IntakeInput, actions: IntakeActions): Promise<IntakeResult> {
 	const reject = async (reason: string): Promise<IntakeResult> => {
@@ -37,14 +46,18 @@ export async function intakeIncomingMail(env: CloudflareEnv, input: IntakeInput,
 	const service = await incoming(env);
 	if (!service) return reject(EMAIL_APP_OFF_REASON);
 	// A failed check never stops mail from being stored (a migration may be pending); the queue retries it.
-	const domain = await getRecipientDomainState(env, input.to).catch((error) => {
-		console.error(`Domain check failed for ${input.to}`, error);
+	const recipient = await recipientState(env, input).catch((error) => {
+		console.error(`Recipient check failed for ${input.to}`, error);
 		return "active" as const;
 	});
-	if (domain === "pending") throw new RecipientDomainPendingError(input.to);
-	if (domain === "unmanaged") {
+	if (recipient === "pending") throw new RecipientDomainPendingError(input.to);
+	if (recipient === "unmanaged") {
 		console.warn(`Refused mail for a domain not managed here: ${input.to}`);
 		return reject(UNMANAGED_DOMAIN_REASON);
+	}
+	if (recipient === "unknown") {
+		console.warn(`Refused mail for an address that does not exist: ${input.to}`);
+		return reject(UNKNOWN_ADDRESS_REASON);
 	}
 	return service.intake(env, input, actions);
 }
