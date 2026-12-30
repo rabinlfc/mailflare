@@ -3,11 +3,10 @@ import { SMTPServer } from "smtp-server";
 import type { SMTPServerSession } from "smtp-server";
 import { intakeIncomingMail } from "@/lib/email/incoming-service";
 import { inboundAttachmentLimitReasonFromRaw } from "@/lib/email/inbound-attachments";
-import { recordRuleMatch, resolveInboundAddress } from "@/lib/email/routing";
+import { getRecipientDomainState, UNKNOWN_ADDRESS_REASON, UNMANAGED_DOMAIN_REASON } from "@/lib/email/recipient-domain";
+import { hasHeaderRules, recordRuleMatch, resolveInboundAddress } from "@/lib/email/routing";
 import { isPublicIpv4 } from "@/lib/spam/domain-utils";
 import { getDb } from "@/db";
-import { domains } from "@/db/schema";
-import { eq } from "drizzle-orm";
 import { verifySmtpAuthentication } from "./smtp-auth";
 import type { Mailer } from "./mailer";
 
@@ -63,8 +62,8 @@ export function startSmtpListener(
 				return;
 			}
 			const from = session.envelope.mailFrom ? session.envelope.mailFrom.address : "";
-			recipientRejectReason(env, from, address.address).then(
-				(reason) => callback(reason ? Object.assign(new Error(reason), { responseCode: 550 }) : undefined),
+			recipientRefusal(env, from, address.address).then(
+				(refusal) => callback(refusal ? Object.assign(new Error(refusal.reason), { responseCode: refusal.code }) : undefined),
 				(error) => {
 					console.error("SMTP recipient lookup failed", error);
 					callback(Object.assign(new Error("Temporary failure, try again later"), { responseCode: 451 }));
@@ -154,20 +153,24 @@ export function startSmtpListener(
 }
 
 /**
- * Why a recipient is refused at RCPT TO, or null to accept it. Unknown domains are refused so
- * nothing is buffered for mail we would drop anyway. Reject rules only look at the envelope, so
- * they are applied here too: DATA has one reply for every recipient, and a 550 there would tell
- * the sender that recipients we already stored never got the message.
+ * Why a recipient is refused at RCPT TO, or null to accept it. Unmanaged domains and addresses
+ * nothing takes are refused so nothing is buffered for mail we would drop anyway, and a domain
+ * whose setup is not finished is a temporary failure, so the sender retries. Reject rules only
+ * look at the envelope, so they are applied here too: DATA has one reply for every recipient, and
+ * a 550 there would tell the sender that recipients we already stored never got the message. Only
+ * a rule that reads the headers can still give an unknown address a route, so intake settles those.
  */
-async function recipientRejectReason(env: CloudflareEnv, from: string, to: string): Promise<string | null> {
+async function recipientRefusal(env: CloudflareEnv, from: string, to: string): Promise<{ code: 451 | 550; reason: string } | null> {
+	const domain = await getRecipientDomainState(env, to);
+	if (domain === "unmanaged") return { code: 550, reason: UNMANAGED_DOMAIN_REASON };
+	if (domain === "pending") return { code: 451, reason: "Domain setup is not finished, try again later" };
+	if (domain === "report") return null;
 	const db = getDb(env);
-	const hostname = to.slice(to.lastIndexOf("@") + 1).toLowerCase();
-	const [domain] = await db.select({ id: domains.id }).from(domains).where(eq(domains.hostname, hostname)).limit(1);
-	if (!domain) return "Relay access denied";
 	const decision = await resolveInboundAddress(db, to, from);
-	if (decision?.action !== "reject") return null;
+	if (!decision) return (await hasHeaderRules(db, to)) ? null : { code: 550, reason: UNKNOWN_ADDRESS_REASON };
+	if (decision.action !== "reject") return null;
 	if (decision.ruleId) await recordRuleMatch(db, decision.ruleId).catch(() => undefined);
-	return decision.rejectReason ?? "Message rejected by routing rule";
+	return { code: 550, reason: decision.rejectReason ?? "Message rejected by routing rule" };
 }
 
 /** The message without the sender's own `X-SES-*` receipt headers. */

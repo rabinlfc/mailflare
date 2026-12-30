@@ -17,6 +17,11 @@ reject rules and forwarding rules still act at Cloudflare's edge. If the server
 is unreachable or answers with an error, the Worker throws, so Email Routing
 returns a temporary failure and the sender's mail server retries later.
 
+The server answers 503 for a domain whose setup is not finished (added with
+**Skip DNS setup**), so that mail is retried too. Mail for a domain it does not
+manage, or for an address that does not exist there, gets a reject decision and
+bounces.
+
 A server on Vercel (see [docs/deploy-vercel.md](../../docs/deploy-vercel.md)) cannot receive more than 4.5 MB in one request,
 so the Worker puts larger messages in the server's object storage through `/api/inbound/upload` first. Other
 servers answer 404 there and get the message directly.
