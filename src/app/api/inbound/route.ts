@@ -2,10 +2,12 @@ import { NextResponse } from "next/server";
 import { getEnv } from "@/lib/cloudflare";
 import { intakeIncomingMail } from "@/lib/email/incoming-service";
 import { verifyInboundSignature, verifyInboundSignatureV2 } from "@/lib/email/intake-signature";
+import type { IntakeResult } from "@/lib/email/intake-types";
 import { inboundAttachmentLimitReasonFromRaw } from "@/lib/email/inbound-attachments";
 import { RequestBodyTooLargeError } from "@/lib/http/errors";
 import { readRawBody } from "@/lib/http/request";
 import { readHeaderMap } from "@/lib/email/provider-trace";
+import { RecipientDomainPendingError } from "@/lib/email/recipient-domain";
 import { RELAY_UPLOAD_OWNER, UPLOAD_KEY_HEADER } from "@/lib/uploads/constants";
 import { directUploadsEnabled, readUpload } from "@/lib/uploads/direct";
 
@@ -18,6 +20,7 @@ const MAX_RELAY_BYTES = 25 * 1024 * 1024;
  * The body is the raw RFC 5322 message; envelope addresses travel in headers and
  * the request is HMAC-signed with INBOUND_WEBHOOK_SECRET. The response tells the
  * relay whether to reject or forward, since only it can act on the live message.
+ * Any error status makes the relay fail temporarily, so the sender retries: 503 for a domain still being set up.
  */
 export async function POST(request: Request) {
 	const env = getEnv();
@@ -72,18 +75,25 @@ export async function POST(request: Request) {
 	// A keep-copy forward rule and account forwarding can both ask for a forward.
 	const forwardToAll: string[] = [];
 	let forwardHeaders: Record<string, string> = {};
-	const result = await intakeIncomingMail(
-		env,
-		{ from, to, raw, headers },
-		{
-			// The relay performs the forward on the live message; report it as done so keep-copy applies.
-			forward: async (destination, extra) => {
-				forwardToAll.push(destination);
-				forwardHeaders = extra;
-				return true;
+	let result: IntakeResult;
+	try {
+		result = await intakeIncomingMail(
+			env,
+			{ from, to, raw, headers },
+			{
+				// The relay performs the forward on the live message; report it as done so keep-copy applies.
+				forward: async (destination, extra) => {
+					forwardToAll.push(destination);
+					forwardHeaders = extra;
+					return true;
+				},
 			},
-		},
-	);
+		);
+	} catch (error) {
+		if (!(error instanceof RecipientDomainPendingError)) throw error;
+		console.warn(error.message);
+		return NextResponse.json({ error: error.message, code: "DOMAIN_PENDING" }, { status: 503 });
+	}
 	// Relays deployed before forwardToAll only read forwardTo, which keeps its old value (the last one).
 	const forwardTo = forwardToAll.at(-1) ?? null;
 	return NextResponse.json({ ...result, forwardTo, forwardToAll, forwardHeaders });

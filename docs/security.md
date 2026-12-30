@@ -27,7 +27,18 @@ Public share links stop working when the message goes to Trash or Spam, or the m
 | SES and Resend | The provider's verdicts |
 | Self-hosted SMTP | Mailflare checks them itself. If DNS takes over 10 seconds, there is no result and mail is delivered. |
 
-The SMTP listener never trusts authentication or `Received` headers written by the sender. It refuses unmanaged domains before accepting the message.
+The SMTP listener never trusts authentication or `Received` headers written by the sender.
+
+## Mail for domains that do not receive here
+
+The SMTP listener and the Cloudflare relay never accept mail for a domain that cannot keep it:
+
+| Domain | Answer |
+| --- | --- |
+| Not on this installation, a `Send-as` domain that is not active, or the domain of someone's connected outside account | Refused for good (SMTP 550), so the sender gets a bounce |
+| Added with **Skip DNS setup** and not confirmed yet | Temporary failure (SMTP 451, or 503 to the relay). Most senders keep retrying for a few days, so the mail arrives once you confirm the setup |
+
+The SMTP listener answers each recipient before the message is sent.
 
 ## Webhooks
 

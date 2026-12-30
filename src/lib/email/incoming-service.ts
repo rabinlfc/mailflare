@@ -5,6 +5,7 @@ import type { BatchBudget } from "@/lib/deliverability/ingest";
 import type { InboundQueueMessage } from "@/lib/email/inbound";
 import type { IncomingMailServiceV1, ProviderMailInput } from "@/lib/email/incoming-service-types";
 import type { IntakeActions, IntakeInput, IntakeResult } from "@/lib/email/intake-types";
+import { getRecipientDomainState, RecipientDomainPendingError, UNMANAGED_DOMAIN_REASON } from "@/lib/email/recipient-domain";
 
 /*
  * Where mail enters core. Receiving itself belongs to the Email app. With the app off, or not in the build, mail is
@@ -23,11 +24,29 @@ export async function handleIncomingMail(env: CloudflareEnv, message: IncomingMa
 	message.reject(EMAIL_APP_OFF_REASON);
 }
 
+/**
+ * Takes mail from the SMTP listener and the relay. The Email app stores mail it finds no route for and the queue drops it
+ * later, when the sender can no longer be told, so a domain that receives nothing is settled here: refused when it is
+ * not ours, RecipientDomainPendingError (a temporary failure) while its setup is not finished.
+ */
 export async function intakeIncomingMail(env: CloudflareEnv, input: IntakeInput, actions: IntakeActions): Promise<IntakeResult> {
+	const reject = async (reason: string): Promise<IntakeResult> => {
+		await actions.reject?.(reason);
+		return { action: "reject", reason };
+	};
 	const service = await incoming(env);
-	if (service) return service.intake(env, input, actions);
-	await actions.reject?.(EMAIL_APP_OFF_REASON);
-	return { action: "reject", reason: EMAIL_APP_OFF_REASON };
+	if (!service) return reject(EMAIL_APP_OFF_REASON);
+	// A failed check never stops mail from being stored (a migration may be pending); the queue retries it.
+	const domain = await getRecipientDomainState(env, input.to).catch((error) => {
+		console.error(`Domain check failed for ${input.to}`, error);
+		return "active" as const;
+	});
+	if (domain === "pending") throw new RecipientDomainPendingError(input.to);
+	if (domain === "unmanaged") {
+		console.warn(`Refused mail for a domain not managed here: ${input.to}`);
+		return reject(UNMANAGED_DOMAIN_REASON);
+	}
+	return service.intake(env, input, actions);
 }
 
 export async function intakeProviderMail(env: CloudflareEnv, input: ProviderMailInput): Promise<{ delivered: number; dropped: string | null }> {
